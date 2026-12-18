@@ -169,40 +169,102 @@ final class SystemStatus: ObservableObject {
 final class BluetoothWatcher: NSObject {
     var onEvent: ((LiveActivity) -> Void)?
     private var connectNote: IOBluetoothUserNotification?
+    private var running = false
+    /// Address -> wait token. A link has to survive the battery lookup before it is announced.
+    private var pending: [String: UUID] = [:]
+    /// Address -> name for connections that were actually announced.
+    private var announced: [String: String] = [:]
+    private var disconnectNotes: [String: IOBluetoothUserNotification] = [:]
 
     func start() {
+        guard !running else { return }
+        running = true
         connectNote = IOBluetoothDevice.register(forConnectNotifications: self,
                                                  selector: #selector(deviceConnected(_:device:)))
     }
 
     func stop() {
+        running = false
         connectNote?.unregister()
         connectNote = nil
+        disconnectNotes.values.forEach { $0.unregister() }
+        disconnectNotes.removeAll()
+        pending.removeAll()
+        announced.removeAll()
     }
 
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        let name = device.name ?? "Bluetooth device"
-        let key = device.addressString ?? name
-        device.register(forDisconnectNotification: self, selector: #selector(deviceDisconnected(_:device:)))
-        // Battery registry entries appear a moment after the link comes up.
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
-            let battery = Self.batterySummary(for: name)
-            let activity = LiveActivity(
-                id: "bt.\(key)", kind: .bluetooth, symbol: Self.symbol(for: name),
-                title: name, subtitle: battery ?? "Connected", progress: nil, tint: UI.info, duration: 5)
-            DispatchQueue.main.async {
-                self?.onEvent?(activity)
-                Feedback.tap()
+        // macOS also posts these for the short-lived BLE links to same-account iPhone/iPad
+        // devices (Continuity). Wait until the battery registry has had time to settle, then
+        // verify the link is still alive and has a resolvable name before announcing it. A
+        // link that is already gone must not leave a "Connected" banner behind.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.running,
+                  let address = device.addressString, !address.isEmpty,
+                  self.pending[address] == nil, self.announced[address] == nil else { return }
+            let wait = UUID()
+            self.pending[address] = wait
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.running, self.pending[address] == wait else { return }
+                guard device.isConnected(), let name = Self.cleanName(device) else {
+                    self.pending.removeValue(forKey: address)
+                    return
+                }
+                // Battery registry entries appear a moment after the link comes up.
+                DispatchQueue.global(qos: .utility).async { [self] in
+                    let battery = Self.batterySummary(for: name)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.running, self.pending[address] == wait else { return }
+                        guard device.isConnected(), let finalName = Self.cleanName(device) else {
+                            self.pending.removeValue(forKey: address)
+                            return
+                        }
+                        guard let disconnect = device.register(
+                            forDisconnectNotification: self,
+                            selector: #selector(deviceDisconnected(_:device:))
+                        ) else {
+                            self.pending.removeValue(forKey: address)
+                            return
+                        }
+                        self.pending.removeValue(forKey: address)
+                        self.disconnectNotes[address] = disconnect
+                        self.announced[address] = finalName
+                        self.onEvent?(LiveActivity(
+                            id: "bt.\(address)", kind: .bluetooth,
+                            symbol: Self.symbol(for: finalName), title: finalName,
+                            subtitle: battery ?? "Connected", progress: nil,
+                            tint: UI.info, duration: 5))
+                        Feedback.tap()
+                    }
+                }
             }
         }
     }
 
     @objc private func deviceDisconnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        note.unregister()
-        let name = device.name ?? "Bluetooth device"
-        onEvent?(LiveActivity(id: "bt.off.\(device.addressString ?? name)", kind: .bluetooth,
-                              symbol: Self.symbol(for: name), title: name, subtitle: "Disconnected",
-                              progress: nil, tint: UI.muted, duration: 3))
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.running else { return }
+            note.unregister()
+            var address = device.addressString.flatMap { $0.isEmpty ? nil : $0 }
+            if address == nil {
+                address = self.disconnectNotes.first { $0.value === note }?.key
+            }
+            guard let address else { return }
+            self.disconnectNotes.removeValue(forKey: address)
+            self.pending.removeValue(forKey: address)
+            // Only announce a disconnect for a connection that was announced as connected.
+            guard let name = self.announced.removeValue(forKey: address) else { return }
+            self.onEvent?(LiveActivity(
+                id: "bt.off.\(address)", kind: .bluetooth,
+                symbol: Self.symbol(for: name), title: name, subtitle: "Disconnected",
+                progress: nil, tint: UI.muted, duration: 3))
+        }
+    }
+
+    private static func cleanName(_ device: IOBluetoothDevice) -> String? {
+        guard let name = device.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        return name
     }
 
     /// Reads BatteryPercentLeft/Right/Case (AirPods) or BatteryPercent (others) from the IO registry.
